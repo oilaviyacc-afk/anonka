@@ -5,6 +5,9 @@ on:
   push:
     branches: [ main, master ]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -60,9 +63,18 @@ jobs:
           chmod +x gradlew
           ./gradlew :TMessagesProj_App:assembleAfatDebug --stacktrace "-Dorg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g"
 
-      - name: Выложить APK
-        uses: actions/upload-artifact@v4
+      - name: Переименовать в SafeGram.apk
+        run: |
+          APK=$(find tg/TMessagesProj_App/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "Найден: $APK"
+          cp "$APK" SafeGram.apk
+          ls -la SafeGram.apk
+
+      - name: Выложить APK в Releases (без zip)
+        uses: softprops/action-gh-release@v2
         with:
-          name: SafeGram-apk
-          path: tg/TMessagesProj_App/build/outputs/apk/**/*.apk
-          if-no-files-found: error
+          tag_name: build-${{ github.run_number }}
+          name: SafeGram сборка ${{ github.run_number }}
+          body: Скачай SafeGram.apk ниже и установи на телефон.
+          files: SafeGram.apk
+          make_latest: true

@@ -1,0 +1,1518 @@
+diff --git a/TMessagesProj/build.gradle b/TMessagesProj/build.gradle
+index 1bbc8b8..14487b2 100644
+--- a/TMessagesProj/build.gradle
++++ b/TMessagesProj/build.gradle
+@@ -158,6 +158,10 @@ android {
+     defaultConfig {
+         minSdk 23
+ 
++        ndk {
++            abiFilters "arm64-v8a" // SafeGram: только 64-бит ARM (Samsung A52 и почти все телефоны) — сборка в 4 раза быстрее
++        }
++
+         vectorDrawables.generatedDensities = ['mdpi', 'hdpi', 'xhdpi', 'xxhdpi']
+ 
+         multiDexEnabled true
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java b/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
+index 6898ab9..3fb1f37 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
+@@ -337,6 +337,7 @@ public class ApplicationLoader extends Application {
+         if (applicationContext == null) {
+             applicationContext = getApplicationContext();
+         }
++        SafeVault.applyCustomApi(); // SafeGram: свой API ID / Hash
+ 
+         NativeLoader.initNativeLibs(ApplicationLoader.applicationContext);
+ 
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java b/TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java
+index 2750d4c..a21e10f 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java
+@@ -5009,6 +5009,9 @@ public class MediaDataController extends BaseController {
+         ArrayList<TLRPC.TL_topPeer> hintsFinal = new ArrayList<>();
+         if (SharedConfig.passcodeHash.length() <= 0) {
+             for (int a = 0; a < hints.size(); a++) {
++                if (SafeVault.isHidden(currentAccount, MessageObject.getPeerId(hints.get(a).peer))) {
++                    continue; // SafeVault: не светим скрытые чаты в ярлыках
++                }
+                 hintsFinal.add(hints.get(a));
+                 if (hintsFinal.size() == maxShortcuts - 2) {
+                     break;
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
+index 5e8a3a7..236ce41 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
+@@ -4795,6 +4795,7 @@ public class MessagesController extends BaseController implements NotificationCe
+         if (user == null) {
+             return false;
+         }
++        SafeVault.decorateSelf(currentAccount, user); // SafeGram: свой цвет ника / галочка
+         fromCache = fromCache && user.id / 1000 != 333 && user.id != 777000;
+         TLRPC.User oldUser = users.get(user.id);
+         if (oldUser == user && !force) {
+@@ -8658,7 +8659,7 @@ public class MessagesController extends BaseController implements NotificationCe
+                         }
+ 
+                         TL_account.updateStatus req = new TL_account.updateStatus();
+-                        req.offline = false;
++                        req.offline = SafeVault.isGhostOnline(); // SafeGram: «невидимка» — не показываться в сети
+                         statusRequest = getConnectionsManager().sendRequest(req, (response, error) -> {
+                             if (error == null) {
+                                 lastStatusUpdateTime = System.currentTimeMillis();
+@@ -9519,6 +9520,9 @@ public class MessagesController extends BaseController implements NotificationCe
+     }
+ 
+     public boolean sendTyping(long dialogId, long threadMsgId, int action, String emojicon, int classGuid) {
++        if (SafeVault.isGhostTyping()) {
++            return false; // SafeGram: режим «призрак» — собеседник не видит «печатает…»
++        }
+         if (action < 0 || action >= sendingTypings.length || dialogId == 0) {
+             return false;
+         }
+@@ -12725,6 +12729,12 @@ public class MessagesController extends BaseController implements NotificationCe
+     }
+ 
+     private void completeReadTask(ReadTask task) {
++        if (SafeVault.isGhostRead()) {
++            boolean broadcast = task.dialogId < 0 && ChatObject.isChannelAndNotMegaGroup(getChat(-task.dialogId));
++            if (!broadcast) {
++                return; // SafeGram: «не читать» — собеседник не видит две галочки
++            }
++        }
+         if (task.replyId != 0 && task.monoForumPeerId == 0) {
+             TLRPC.TL_messages_readDiscussion req = new TLRPC.TL_messages_readDiscussion();
+             req.msg_id = (int) task.replyId;
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java
+index f6c12ca..9789dd6 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java
+@@ -1728,6 +1728,10 @@ public class MessagesStorage extends BaseController {
+         storageQueue.postRunnable(() -> saveDiffParamsInternal(seq, pts, date, qts));
+     }
+ 
++    public void safeVaultRecount() {
++        storageQueue.postRunnable(() -> resetAllUnreadCounters(false));
++    }
++
+     public void updateMutedDialogsFiltersCounters() {
+         storageQueue.postRunnable(() -> resetAllUnreadCounters(true));
+     }
+@@ -3573,6 +3577,9 @@ public class MessagesStorage extends BaseController {
+             while (cursor.next()) {
+                 int folderId = cursor.intValue(1);
+                 long did = cursor.longValue(0);
++                if (SafeVault.isHidden(currentAccount, did)) {
++                    continue; // SafeVault: скрытые чаты не считаем в счётчиках
++                }
+                 int unread;
+                 int mentions = 0;
+                 if (isForum(did, FORUM_TYPE_CHAT | FORUM_TYPE_BOT | FORUM_TYPE_DIRECT)) {
+@@ -7004,6 +7011,9 @@ public class MessagesStorage extends BaseController {
+                     continue;
+                 }
+                 long did = array.keyAt(a);
++                if (!read && SafeVault.isHidden(currentAccount, did)) {
++                    continue; // SafeVault
++                }
+                 if (read) {
+                     if (b == 0) {
+                         dialogsWithUnread.remove(did);
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java b/TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java
+index ddf7585..37cbbe2 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java
+@@ -1139,6 +1139,9 @@ public class NotificationsController extends BaseController implements Notificat
+ 
+             for (int a = 0; a < messageObjects.size(); a++) {
+                 MessageObject messageObject = messageObjects.get(a);
++                if (messageObject != null && SafeVault.isHidden(currentAccount, messageObject.getDialogId())) {
++                    continue; // SafeVault: никаких уведомлений из сейфа
++                }
+                 if (messageObject.messageOwner != null && (messageObject.isImportedForward() ||
+                         messageObject.messageOwner.action instanceof TLRPC.TL_messageActionSetMessagesTTL ||
+                         messageObject.messageOwner.silent && (messageObject.messageOwner.action instanceof TLRPC.TL_messageActionContactSignUp || messageObject.messageOwner.action instanceof TLRPC.TL_messageActionUserJoined)) ||
+@@ -1810,6 +1813,9 @@ public class NotificationsController extends BaseController implements Notificat
+                         final ArrayList<TLRPC.Dialog> dialogs = new ArrayList<>(MessagesController.getInstance(a).allDialogs);
+                         for (int i = 0, N = dialogs.size(); i < N; i++) {
+                             TLRPC.Dialog dialog = dialogs.get(i);
++                            if (dialog != null && SafeVault.isHidden(a, dialog.id)) {
++                                continue;
++                            }
+                             if (dialog != null && DialogObject.isChatDialog(dialog.id)) {
+                                 TLRPC.Chat chat = getMessagesController().getChat(-dialog.id);
+                                 if (ChatObject.isNotInChat(chat) || ChatObject.isCommunity(chat)) {
+@@ -1831,6 +1837,9 @@ public class NotificationsController extends BaseController implements Notificat
+                     try {
+                         for (int i = 0, N = MessagesController.getInstance(a).allDialogs.size(); i < N; i++) {
+                             TLRPC.Dialog dialog = MessagesController.getInstance(a).allDialogs.get(i);
++                            if (SafeVault.isHidden(a, dialog.id)) {
++                                continue;
++                            }
+                             if (DialogObject.isChatDialog(dialog.id)) {
+                                 TLRPC.Chat chat = getMessagesController().getChat(-dialog.id);
+                                 if (ChatObject.isNotInChat(chat) || ChatObject.isCommunity(chat)) {
+@@ -3330,6 +3339,9 @@ public class NotificationsController extends BaseController implements Notificat
+     }
+ 
+     private int getNotifyOverride(SharedPreferences preferences, long dialog_id, long topicId) {
++        if (SafeVault.isHidden(currentAccount, dialog_id)) {
++            return 2; // SafeVault: чат в сейфе — уведомления выключены
++        }
+         int notifyOverride = dialogsNotificationsFacade.getProperty(NotificationsSettingsFacade.PROPERTY_NOTIFY, dialog_id, topicId, -1);
+         if (notifyOverride == 3) {
+             int muteUntil = dialogsNotificationsFacade.getProperty(NotificationsSettingsFacade.PROPERTY_NOTIFY_UNTIL, dialog_id, topicId, 0);
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/SafeVault.java b/TMessagesProj/src/main/java/org/telegram/messenger/SafeVault.java
+new file mode 100644
+index 0000000..6a6d444
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/SafeVault.java
+@@ -0,0 +1,561 @@
++package org.telegram.messenger;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++
++import org.telegram.tgnet.TLRPC;
++
++import java.security.MessageDigest;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.Set;
++import java.util.concurrent.CopyOnWriteArrayList;
++
++/**
++ * «Сейф» — скрытые чаты.
++ *
++ * Чаты из сейфа:
++ *  - не видны в общем списке, во вкладках-папках, в архиве, в поиске и в ярлыках;
++ *  - не присылают уведомлений и не увеличивают счётчик на иконке;
++ *  - всё хранится только на этом телефоне, на сервер Telegram ничего не уходит,
++ *    поэтому собеседник ничего не замечает.
++ *
++ * Открывается вводом секретного кода в строку поиска, закрывается красной кнопкой.
++ */
++public class SafeVault {
++
++    public interface Listener {
++        void onSafeVaultChanged();
++    }
++
++    public static final String DEFAULT_CODE = "*1337#";
++
++    private static final String PREFS = "safe_vault";
++    private static final Object lock = new Object();
++    private static final HashMap<Integer, HashSet<Long>> hiddenByAccount = new HashMap<>();
++    private static final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
++    private static final HashMap<Long, TLRPC.Dialog> stubDialogs = new HashMap<>();
++
++    private static volatile boolean open;
++
++    private static SharedPreferences prefs() {
++        return ApplicationLoader.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
++    }
++
++    // ---------- состояние ----------
++
++    public static boolean isOpen() {
++        return open;
++    }
++
++    public static void open() {
++        if (!open) {
++            open = true;
++            notifyChanged();
++        }
++    }
++
++    public static void close() {
++        if (open) {
++            open = false;
++            notifyChanged();
++        }
++    }
++
++    // ---------- список скрытых ----------
++
++    private static HashSet<Long> set(int account) {
++        HashSet<Long> s = hiddenByAccount.get(account);
++        if (s == null) {
++            s = new HashSet<>();
++            Set<String> raw = prefs().getStringSet("ids_" + account, null);
++            if (raw != null) {
++                for (String v : raw) {
++                    try {
++                        s.add(Long.parseLong(v));
++                    } catch (Exception ignore) {
++                    }
++                }
++            }
++            hiddenByAccount.put(account, s);
++        }
++        return s;
++    }
++
++    private static void save(int account, HashSet<Long> s) {
++        HashSet<String> raw = new HashSet<>();
++        for (Long id : s) {
++            raw.add(String.valueOf(id));
++        }
++        prefs().edit().putStringSet("ids_" + account, raw).apply();
++    }
++
++    public static boolean isHidden(int account, long dialogId) {
++        if (dialogId == 0) {
++            return false;
++        }
++        synchronized (lock) {
++            HashSet<Long> s = set(account);
++            return !s.isEmpty() && s.contains(dialogId);
++        }
++    }
++
++    public static boolean hasHidden(int account) {
++        synchronized (lock) {
++            return !set(account).isEmpty();
++        }
++    }
++
++    public static ArrayList<Long> getHidden(int account) {
++        synchronized (lock) {
++            return new ArrayList<>(set(account));
++        }
++    }
++
++    public static void hide(int account, ArrayList<Long> dialogIds) {
++        synchronized (lock) {
++            HashSet<Long> s = set(account);
++            for (Long id : dialogIds) {
++                if (id != null && id != 0) {
++                    s.add(id);
++                }
++            }
++            save(account, s);
++        }
++        // убираем уже показанные уведомления от этих чатов
++        for (Long id : dialogIds) {
++            if (id != null) {
++                try {
++                    NotificationsController.getInstance(account).removeNotificationsForDialog(id);
++                } catch (Exception e) {
++                    FileLog.e(e);
++                }
++            }
++        }
++        afterListChanged(account);
++    }
++
++    public static void unhide(int account, ArrayList<Long> dialogIds) {
++        synchronized (lock) {
++            HashSet<Long> s = set(account);
++            for (Long id : dialogIds) {
++                s.remove(id);
++                stubDialogs.remove(id);
++            }
++            save(account, s);
++        }
++        afterListChanged(account);
++    }
++
++    private static void afterListChanged(int account) {
++        try {
++            MediaDataController.getInstance(account).buildShortcuts();
++        } catch (Exception e) {
++            FileLog.e(e);
++        }
++        try {
++            MessagesStorage.getInstance(account).safeVaultRecount();
++        } catch (Exception e) {
++            FileLog.e(e);
++        }
++        try {
++            NotificationsController.getInstance(account).updateBadge();
++        } catch (Exception e) {
++            FileLog.e(e);
++        }
++        notifyChanged();
++    }
++
++    // ---------- доп. функции ----------
++
++    public static boolean isGhostTyping() {
++        return prefs().getBoolean("ghost_typing", false);
++    }
++
++    public static void setGhostTyping(boolean value) {
++        prefs().edit().putBoolean("ghost_typing", value).apply();
++    }
++
++    public static boolean isNoScreenshots() {
++        return prefs().getBoolean("no_screenshots", false);
++    }
++
++    public static void setNoScreenshots(boolean value) {
++        prefs().edit().putBoolean("no_screenshots", value).apply();
++        notifyChanged();
++    }
++
++    public static boolean isGhostRead() {
++        return prefs().getBoolean("ghost_read", false);
++    }
++
++    public static void setGhostRead(boolean value) {
++        prefs().edit().putBoolean("ghost_read", value).apply();
++    }
++
++    public static boolean isGhostOnline() {
++        return prefs().getBoolean("ghost_online", false);
++    }
++
++    public static void setGhostOnline(boolean value) {
++        prefs().edit().putBoolean("ghost_online", value).apply();
++    }
++
++    public static boolean isHideStories() {
++        return prefs().getBoolean("hide_stories", false);
++    }
++
++    public static void setHideStories(boolean value) {
++        prefs().edit().putBoolean("hide_stories", value).apply();
++        notifyChanged();
++        AndroidUtilities.runOnUIThread(() -> {
++            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
++                if (UserConfig.getInstance(a).isClientActivated()) {
++                    NotificationCenter.getInstance(a).postNotificationName(NotificationCenter.storiesUpdated);
++                }
++            }
++        });
++    }
++
++    // ---------- свой ник: цвет и галочка (только у тебя на телефоне) ----------
++
++    /** -1 = цвет по умолчанию, 0..6 = цвета Telegram. */
++    public static int getSelfColor() {
++        return prefs().getInt("self_color", -1);
++    }
++
++    public static boolean isSelfVerified() {
++        return prefs().getBoolean("self_verified", false);
++    }
++
++    private static boolean isSelf(int account, TLRPC.User user) {
++        if (user == null || user.id == 0) {
++            return false;
++        }
++        long self = UserConfig.getInstance(account).clientUserId;
++        return self != 0 && self == user.id;
++    }
++
++    /** Вызывается при каждом обновлении пользователя: накладывает твой цвет/галочку на твой профиль. */
++    public static void decorateSelf(int account, TLRPC.User user) {
++        if (!isSelf(account, user)) {
++            return;
++        }
++        if (isSelfVerified()) {
++            user.verified = true;
++        }
++        int color = getSelfColor();
++        if (color >= 0) {
++            TLRPC.TL_peerColor pc = new TLRPC.TL_peerColor();
++            pc.flags = 1;
++            pc.color = color;
++            user.color = pc;
++        }
++    }
++
++    public static void setSelfLook(int color, boolean verified) {
++        boolean wasVerified = isSelfVerified();
++        int wasColor = getSelfColor();
++        prefs().edit().putInt("self_color", color).putBoolean("self_verified", verified).apply();
++        AndroidUtilities.runOnUIThread(() -> {
++            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
++                UserConfig uc = UserConfig.getInstance(a);
++                if (!uc.isClientActivated()) {
++                    continue;
++                }
++                MessagesController mc = MessagesController.getInstance(a);
++                TLRPC.User[] list = new TLRPC.User[]{mc.getUser(uc.clientUserId), uc.getCurrentUser()};
++                for (TLRPC.User u : list) {
++                    if (u == null) {
++                        continue;
++                    }
++                    if (wasVerified && !verified) {
++                        u.verified = false;
++                    }
++                    if (wasColor >= 0 && color < 0) {
++                        u.color = null;
++                    }
++                    decorateSelf(a, u);
++                }
++                TLRPC.User me = mc.getUser(uc.clientUserId);
++                if ((wasVerified && !verified) || (wasColor >= 0 && color < 0)) {
++                    // подтягиваем настоящие данные с сервера
++                    if (me != null) {
++                        try {
++                            mc.loadFullUser(me, 0, true);
++                        } catch (Exception e) {
++                            FileLog.e(e);
++                        }
++                    }
++                }
++                NotificationCenter.getInstance(a).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_ALL);
++                NotificationCenter.getInstance(a).postNotificationName(NotificationCenter.mainUserInfoChanged);
++            }
++        });
++    }
++
++    // ---------- свой API ID / API Hash (с my.telegram.org) ----------
++
++    public static int getCustomApiId() {
++        return prefs().getInt("api_id", 0);
++    }
++
++    public static String getCustomApiHash() {
++        return prefs().getString("api_hash", "");
++    }
++
++    /** Вызывается при старте приложения, до подключения к серверам. */
++    public static void applyCustomApi() {
++        try {
++            int id = getCustomApiId();
++            String hash = getCustomApiHash();
++            if (id > 0 && hash != null && hash.length() == 32) {
++                BuildVars.APP_ID = id;
++                BuildVars.APP_HASH = hash;
++                // эти функции работают только с официальным app id
++                BuildVars.SUPPORTS_PASSKEYS = false;
++                BuildVars.SUPPORTS_FPNV = false;
++            }
++        } catch (Exception e) {
++            FileLog.e(e);
++        }
++    }
++
++    public static void setCustomApi(int id, String hash) {
++        if (id <= 0) {
++            prefs().edit().remove("api_id").remove("api_hash").commit();
++        } else {
++            prefs().edit().putInt("api_id", id).putString("api_hash", hash.trim().toLowerCase()).commit();
++        }
++    }
++
++    /** Перезапуск приложения (нужен после смены API ID). */
++    public static void restartApp(android.app.Activity activity) {
++        try {
++            Context ctx = activity.getApplicationContext();
++            android.content.Intent intent = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
++            if (intent != null) {
++                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK);
++                android.app.PendingIntent pi = android.app.PendingIntent.getActivity(ctx, 777, intent,
++                        android.app.PendingIntent.FLAG_CANCEL_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
++                android.app.AlarmManager am = (android.app.AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
++                am.set(android.app.AlarmManager.RTC, System.currentTimeMillis() + 400, pi);
++            }
++        } catch (Exception e) {
++            FileLog.e(e);
++        }
++        activity.finishAffinity();
++        android.os.Process.killProcess(android.os.Process.myPid());
++    }
++
++    // ---------- код ----------
++
++    private static String hash(String text) {
++        try {
++            MessageDigest md = MessageDigest.getInstance("SHA-256");
++            byte[] bytes = md.digest(("tg_safe_vault:" + text).getBytes("UTF-8"));
++            StringBuilder sb = new StringBuilder();
++            for (byte b : bytes) {
++                sb.append(String.format("%02x", b));
++            }
++            return sb.toString();
++        } catch (Exception e) {
++            return text;
++        }
++    }
++
++    public static boolean isCodeChanged() {
++        return prefs().contains("code_hash");
++    }
++
++    public static boolean checkCode(String text) {
++        if (text == null) {
++            return false;
++        }
++        text = text.trim();
++        if (text.length() < 3) {
++            return false;
++        }
++        String stored = prefs().getString("code_hash", null);
++        if (stored == null) {
++            return DEFAULT_CODE.equals(text);
++        }
++        return stored.equals(hash(text));
++    }
++
++    public static void setCode(String code) {
++        prefs().edit().putString("code_hash", hash(code.trim())).apply();
++    }
++
++    // ---------- фильтрация списков ----------
++
++    /** Убирает скрытые чаты из списка (когда сейф закрыт). Возвращает тот же список, если скрывать нечего. */
++    public static ArrayList<TLRPC.Dialog> withoutHidden(int account, ArrayList<TLRPC.Dialog> src) {
++        if (src == null) {
++            return null;
++        }
++        synchronized (lock) {
++            HashSet<Long> s = set(account);
++            if (s.isEmpty()) {
++                return src;
++            }
++            boolean any = false;
++            for (int i = 0, n = src.size(); i < n; i++) {
++                TLRPC.Dialog d = src.get(i);
++                if (d != null && s.contains(d.id)) {
++                    any = true;
++                    break;
++                }
++            }
++            if (!any) {
++                return src;
++            }
++            ArrayList<TLRPC.Dialog> out = new ArrayList<>(src.size());
++            for (int i = 0, n = src.size(); i < n; i++) {
++                TLRPC.Dialog d = src.get(i);
++                if (d == null || !s.contains(d.id)) {
++                    out.add(d);
++                }
++            }
++            return out;
++        }
++    }
++
++    /** Список чатов внутри сейфа. */
++    public static ArrayList<TLRPC.Dialog> vaultDialogs(int account) {
++        MessagesController mc = MessagesController.getInstance(account);
++        ArrayList<TLRPC.Dialog> out = new ArrayList<>();
++        HashSet<Long> ids;
++        synchronized (lock) {
++            ids = new HashSet<>(set(account));
++        }
++        if (ids.isEmpty()) {
++            return out;
++        }
++        HashSet<Long> found = new HashSet<>();
++        ArrayList<TLRPC.Dialog> all = mc.getAllDialogs();
++        for (int i = 0, n = all.size(); i < n; i++) {
++            TLRPC.Dialog d = all.get(i);
++            if (d != null && !(d instanceof TLRPC.TL_dialogFolder) && ids.contains(d.id)) {
++                out.add(d);
++                found.add(d.id);
++            }
++        }
++        // чаты, которые ещё не подгружены в список (старые) — показываем заглушкой
++        for (Long id : ids) {
++            if (found.contains(id)) {
++                continue;
++            }
++            TLRPC.Dialog stub = mc.dialogs_dict.get(id);
++            if (stub == null) {
++                synchronized (lock) {
++                    stub = stubDialogs.get(id);
++                }
++            }
++            if (stub == null) {
++                stub = makeStub(mc, id);
++                if (stub != null) {
++                    synchronized (lock) {
++                        stubDialogs.put(id, stub);
++                    }
++                }
++            }
++            if (stub != null) {
++                out.add(stub);
++            }
++        }
++        return out;
++    }
++
++    private static TLRPC.Dialog makeStub(MessagesController mc, long id) {
++        if (DialogObject.isEncryptedDialog(id)) {
++            return null;
++        }
++        TLRPC.TL_dialog d = new TLRPC.TL_dialog();
++        d.id = id;
++        if (id > 0) {
++            if (mc.getUser(id) == null) {
++                return null;
++            }
++            d.peer = new TLRPC.TL_peerUser();
++            d.peer.user_id = id;
++        } else {
++            TLRPC.Chat chat = mc.getChat(-id);
++            if (chat == null) {
++                return null;
++            }
++            if (ChatObject.isChannel(chat)) {
++                d.peer = new TLRPC.TL_peerChannel();
++                d.peer.channel_id = -id;
++                d.flags = 1;
++            } else {
++                d.peer = new TLRPC.TL_peerChat();
++                d.peer.chat_id = -id;
++            }
++        }
++        return d;
++    }
++
++    /** «Частые собеседники» без скрытых чатов. */
++    public static ArrayList<TLRPC.TL_topPeer> visibleHints(int account) {
++        ArrayList<TLRPC.TL_topPeer> src = MediaDataController.getInstance(account).hints;
++        if (open || !hasHidden(account)) {
++            return src;
++        }
++        ArrayList<TLRPC.TL_topPeer> out = new ArrayList<>(src.size());
++        for (int i = 0, n = src.size(); i < n; i++) {
++            TLRPC.TL_topPeer p = src.get(i);
++            if (p == null || p.peer == null || !isHidden(account, MessageObject.getPeerId(p.peer))) {
++                out.add(p);
++            }
++        }
++        return out;
++    }
++
++    /** id диалога для объекта из поиска (User / Chat / EncryptedChat). */
++    public static long objectDialogId(Object obj) {
++        if (obj instanceof TLRPC.User) {
++            return ((TLRPC.User) obj).id;
++        } else if (obj instanceof TLRPC.Chat) {
++            return -((TLRPC.Chat) obj).id;
++        } else if (obj instanceof TLRPC.EncryptedChat) {
++            return DialogObject.makeEncryptedDialogId(((TLRPC.EncryptedChat) obj).id);
++        }
++        return 0;
++    }
++
++    /** Прятать ли объект в обычном (не сейфовом) режиме. */
++    public static boolean shouldHideObject(int account, Object obj) {
++        return !open && isHidden(account, objectDialogId(obj));
++    }
++
++    // ---------- слушатели ----------
++
++    public static void addListener(Listener l) {
++        if (!listeners.contains(l)) {
++            listeners.add(l);
++        }
++    }
++
++    public static void removeListener(Listener l) {
++        listeners.remove(l);
++    }
++
++    private static void notifyChanged() {
++        AndroidUtilities.runOnUIThread(() -> {
++            for (Listener l : listeners) {
++                try {
++                    l.onSafeVaultChanged();
++                } catch (Exception e) {
++                    FileLog.e(e);
++                }
++            }
++            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
++                if (UserConfig.getInstance(a).isClientActivated()) {
++                    NotificationCenter.getInstance(a).postNotificationName(NotificationCenter.dialogsNeedReload);
++                }
++            }
++        });
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java b/TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java
+index 3abf799..ba8a374 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java
+@@ -266,6 +266,7 @@ public class UserConfig extends BaseController {
+             clientUserId = user.id;
+             checkPremiumSelf(oldUser, user);
+         }
++        SafeVault.decorateSelf(currentAccount, user); // SafeGram
+     }
+ 
+     private void checkPremiumSelf(TLRPC.User oldUser, TLRPC.User newUser) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Adapters/DialogsSearchAdapter.java b/TMessagesProj/src/main/java/org/telegram/ui/Adapters/DialogsSearchAdapter.java
+index 46ea8f0..561eb39 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Adapters/DialogsSearchAdapter.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Adapters/DialogsSearchAdapter.java
+@@ -8,6 +8,8 @@
+ 
+ package org.telegram.ui.Adapters;
+ 
++import org.telegram.messenger.SafeVault;
++
+ import static org.telegram.messenger.AndroidUtilities.dp;
+ 
+ import android.content.Context;
+@@ -252,7 +254,7 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+         public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
+             HintDialogCell cell = (HintDialogCell) holder.itemView;
+ 
+-            TLRPC.TL_topPeer peer = MediaDataController.getInstance(currentAccount).hints.get(position);
++            TLRPC.TL_topPeer peer = SafeVault.visibleHints(currentAccount).get(position);
+             TLRPC.Dialog dialog = new TLRPC.TL_dialog();
+             TLRPC.Chat chat = null;
+             TLRPC.User user = null;
+@@ -279,11 +281,14 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+ 
+         @Override
+         public int getItemCount() {
+-            return MediaDataController.getInstance(currentAccount).hints.size();
++            return SafeVault.visibleHints(currentAccount).size();
+         }
+     }
+ 
+     private boolean filter(Object obj) {
++        if (SafeVault.shouldHideObject(currentAccount, obj)) {
++            return false; // SafeVault
++        }
+         if (dialogsType != DialogsActivity.DIALOGS_TYPE_START_ATTACH_BOT) {
+             return true;
+         }
+@@ -643,6 +648,9 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+                                     continue;
+                                 }
+                             }
++                            if (!SafeVault.isOpen() && msg != null && SafeVault.isHidden(currentAccount, msg.getDialogId())) {
++                                continue; // SafeVault
++                            }
+                             searchResultMessages.add(msg);
+                             long dialog_id = MessageObject.getDialogId(message);
+                             ConcurrentHashMap<Long, Integer> read_max = message.out ? MessagesController.getInstance(currentAccount).dialogs_read_outbox_max : MessagesController.getInstance(currentAccount).dialogs_read_inbox_max;
+@@ -946,6 +954,15 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+     }
+ 
+     private void setRecentSearch(ArrayList<RecentSearchObject> arrayList, LongSparseArray<RecentSearchObject> hashMap) {
++        if (arrayList != null && hashMap != null && !SafeVault.isOpen() && SafeVault.hasHidden(currentAccount)) {
++            for (int i = arrayList.size() - 1; i >= 0; i--) {
++                RecentSearchObject o = arrayList.get(i);
++                if (o != null && SafeVault.isHidden(currentAccount, o.did)) {
++                    arrayList.remove(i);
++                    hashMap.remove(o.did);
++                }
++            }
++        }
+         recentSearchObjects = arrayList;
+         recentSearchObjectsById = hashMap;
+         for (int a = 0; a < recentSearchObjects.size(); a++) {
+@@ -1724,7 +1741,7 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+     }
+ 
+     private boolean hasHints() {
+-        return !searchWas && !MediaDataController.getInstance(currentAccount).hints.isEmpty() && (dialogsType != DialogsActivity.DIALOGS_TYPE_START_ATTACH_BOT || dialogsActivity.allowUsers);
++        return !searchWas && !SafeVault.visibleHints(currentAccount).isEmpty() && (dialogsType != DialogsActivity.DIALOGS_TYPE_START_ATTACH_BOT || dialogsActivity.allowUsers);
+     }
+ 
+     private int messagesSectionPosition = -1;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/ShareAlert.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/ShareAlert.java
+index d5bfb6e..8b5c8b6 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/ShareAlert.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/ShareAlert.java
+@@ -8,6 +8,8 @@
+ 
+ package org.telegram.ui.Components;
+ 
++import org.telegram.messenger.SafeVault;
++
+ import static org.telegram.messenger.AndroidUtilities.dp;
+ 
+ import android.animation.Animator;
+@@ -2906,6 +2908,9 @@ public class ShareAlert extends BottomSheet implements NotificationCenter.Notifi
+                 if (dialog.id == selfUserId) {
+                     continue;
+                 }
++                if (!SafeVault.isOpen() && SafeVault.isHidden(currentAccount, dialog.id)) {
++                    continue; // SafeVault
++                }
+                 if (!DialogObject.isEncryptedDialog(dialog.id)) {
+                     if (DialogObject.isUserDialog(dialog.id)) {
+                         if (dialog.folder_id == 1) {
+@@ -3569,7 +3574,7 @@ public class ShareAlert extends BottomSheet implements NotificationCenter.Notifi
+                                 cell.setColors(Theme.key_voipgroup_nameText, Theme.key_voipgroup_inviteMembersBackground);
+                             }
+ 
+-                            TLRPC.TL_topPeer peer = MediaDataController.getInstance(currentAccount).hints.get(position);
++                            TLRPC.TL_topPeer peer = SafeVault.visibleHints(currentAccount).get(position);
+                             TLRPC.Chat chat = null;
+                             TLRPC.User user = null;
+                             long did = 0;
+@@ -3597,7 +3602,7 @@ public class ShareAlert extends BottomSheet implements NotificationCenter.Notifi
+                     });
+                     horizontalListView.setOnItemClickListener((view1, position) -> {
+                         HintDialogCell cell = (HintDialogCell) view1;
+-                        TLRPC.TL_topPeer peer = MediaDataController.getInstance(currentAccount).hints.get(position);
++                        TLRPC.TL_topPeer peer = SafeVault.visibleHints(currentAccount).get(position);
+                         TLRPC.Dialog dialog = new TLRPC.TL_dialog();
+                         TLRPC.Chat chat = null;
+                         TLRPC.User user = null;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/quickforward/QuickShareSelectorOverlayLayout.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/quickforward/QuickShareSelectorOverlayLayout.java
+index e7c1ec0..b20fe4c 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/quickforward/QuickShareSelectorOverlayLayout.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/quickforward/QuickShareSelectorOverlayLayout.java
+@@ -1,5 +1,7 @@
+ package org.telegram.ui.Components.quickforward;
+ 
++import org.telegram.messenger.SafeVault;
++
+ import android.content.Context;
+ import android.content.res.Configuration;
+ import android.graphics.Canvas;
+@@ -178,6 +180,9 @@ public class QuickShareSelectorOverlayLayout extends View {
+             if (dialog.id == selfUserId) {
+                 continue;
+             }
++            if (!SafeVault.isOpen() && SafeVault.isHidden(currentAccount, dialog.id)) {
++                continue; // SafeVault
++            }
+             if (!DialogObject.isEncryptedDialog(dialog.id)) {
+                 if (DialogObject.isUserDialog(dialog.id)) {
+                     TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(dialog.id);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java
+index c986ae7..fe21cbb 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java
+@@ -8,6 +8,8 @@
+ 
+ package org.telegram.ui;
+ 
++import org.telegram.messenger.SafeVault;
++
+ import static org.telegram.messenger.AndroidUtilities.dp;
+ import static org.telegram.messenger.AndroidUtilities.dpf2;
+ import static org.telegram.messenger.AndroidUtilities.lerp;
+@@ -593,6 +595,9 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
+     private ActionBarMenuSubItem clearItem;
+     @Nullable
+     private ActionBarMenuSubItem readItem;
++    private ActionBarMenuSubItem safeVaultItem; // SafeVault
++    private SafeVaultUi safeVaultUi; // SafeVault
++    private boolean safeVaultPicker; // SafeVault
+     @Nullable
+     private ActionBarMenuSubItem blockItem;
+ 
+@@ -716,6 +721,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
+     private final static int add_to_folder = 109;
+     private final static int remove_from_folder = 110;
+     private final static int community_ungroup = 111;
++    private final static int safe_vault_toggle = 150; // SafeVault
+ 
+     private final static int ARCHIVE_ITEM_STATE_PINNED = 0;
+     private final static int ARCHIVE_ITEM_STATE_SHOWED = 1;
+@@ -2739,6 +2745,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
+ 
+         if (arguments != null) {
+             onlySelect = arguments.getBoolean("onlySelect", false);
++            safeVaultPicker = arguments.getBoolean("safeVaultPicker", false);
+             canSelectTopics = arguments.getBoolean("canSelectTopics", false);
+             cantSendToChannels = arguments.getBoolean("cantSendToChannels", false);
+             initialDialogsType = arguments.getInt("dialogsType", DIALOGS_TYPE_DEFAULT);
+@@ -2978,6 +2985,10 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
+     @Override
+     public void onFragmentDestroy() {
+         AndroidUtilities.cancelRunOnUIThread(resortAfterTopicsLoaded);
++        if (safeVaultUi != null) {
++            safeVaultUi.destroy();
++            safeVaultUi = null;
++        }
+         endListViews();
+         super.onFragmentDestroy();
+         if (observersGroup != null) {
+@@ -3323,6 +3334,28 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
+             @Override
+             public void onTextChanged(EditText editText) {
+                 String text = editText.getText().toString();
++                if (!onlySelect && folderId == 0 && communityId == 0 && SafeVault.checkCode(text)) {
++                    // SafeVault: секретный код в поиске — открываем сейф
++                    AndroidUtilities.runOnUIThread(() -> {
++                        fragmentSearchField.editText.getText().clear();
++                        AndroidUtilities.hideKeyboard(fragmentSearchField.editText);
++                        fragmentSearchField.editText.clearFocus();
++                        fragmentSearchFieldWatcher.toggleSearch(false);
++                        SafeVault.open();
++                    });
++                    return;
++                }
++                if (!onlySelect && "safegram".equalsIgnoreCase(text.trim())) {
++                    // SafeGram: слово «safegram» в поиске — меню функций
++                    AndroidUtilities.runOnUIThread(() -> {
++                        fragmentSearchField.editText.getText().clear();
++                        AndroidUtilities.hideKeyboard(fragmentSearchField.editText);
++                        fragmentSearchField.editText.clearFocus();
++                        fragmentSearchFieldWatcher.toggleSearch(false);
++                        SafeVaultUi.showSettings(DialogsActivity.this);
++                    });
++                    return;
++                }
+                 if (!text.isEmpty() || (searchViewPager != null && searchViewPager.dialogsSearchAdapter != null && searchViewPager.dialogsSearchAdapter.hasRecentSearch()) || searchFiltersWasShowed || hasStories) {
+                     searchWas = true;
+                     if (!searchIsShowed) {
+@@ -3852,6 +3885,21 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
+                     fragmentSearchFieldWatcher.toggleSearch(true);
+                 } else if (id == 11) {
+                     openAccountSelector(switchItem);
++                } else if (id == safe_vault_toggle) {
++                    // SafeVault: спрятать / вернуть выбранные чаты
++                    ArrayList<Long> ids = new ArrayList<>(selectedDialogs);
++                    if (SafeVault.isOpen()) {
++                        SafeVault.unhide(currentAccount, ids);
++                        if (getParentActivity() != null) {
++                            android.widget.Toast.makeText(getParentActivity(), "Убрано из сейфа", android.widget.Toast.LENGTH_SHORT).show();
++                        }
++                    } else {
++                        SafeVault.hide(currentAccount, ids);
++                        if (getParentActivity() != null) {
++                            android.widget.Toast.makeText(getParentActivity(), "Спрятано в сейф", android.widget.Toast.LENGTH_SHORT).show();
++                        }
++                    }
++                    hideActionMode(true);
+                 } else if (id == add_to_folder) {
+                     FiltersListBottomSheet sheet = new FiltersListBottomSheet(DialogsActivity.this, selectedDialogs);
+                     sheet.setDelegate((filter, checked) -> {
+@@ -4669,6 +4717,12 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
+ 
+         floatingButton3 = new FragmentFloatingButton(context, resourceProvider);
+         contentView.addView(floatingButton3, FragmentFloatingButton.createDefaultLayoutParams());
++        if (!onlySelect && folderId == 0 && communityId == 0) {
++            if (safeVaultUi != null) {
++                safeVaultUi.destroy();
++            }
++            safeVaultUi = new SafeVaultUi(this, contentView); // SafeVault
++        }
+         floatingButton3.setOnClickListener(v -> {
+             if (parentLayout != null && parentLayout.isInPreviewMode()) {
+                 finishPreviewFragment();
+@@ -6698,6 +6752,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
+         readItem = otherItem.addSubItem(read, R.drawable.msg_markread, LocaleController.getString(R.string.MarkAsRead));
+         clearItem = otherItem.addSubItem(clear, R.drawable.msg_clear, LocaleController.getString(R.string.ClearHistory));
+         blockItem = otherItem.addSubItem(block, R.drawable.msg_block, LocaleController.getString(R.string.BlockUser));
++        safeVaultItem = otherItem.addSubItem(safe_vault_toggle, R.drawable.msg_secret, "Спрятать в сейф");
+ 
+         muteItem.setOnLongClickListener(e -> {
+             performSelectedDialogsAction(selectedDialogs, mute, true, true);
+@@ -7269,6 +7324,12 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
+ 
+     @Override
+     public boolean onBackPressed(boolean invoked) {
++        if (!onlySelect && folderId == 0 && communityId == 0 && SafeVault.isOpen() && !actionBar.isActionModeShowed() && !searching) {
++            if (invoked) {
++                SafeVault.close(); // SafeVault: «назад» тоже выходит из сейфа
++            }
++            return false;
++        }
+         if (hasShownSheet()) {
+             if (invoked) closeSheet();
+             return false;
+@@ -8879,6 +8940,9 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
+         if (floatingButton3 != null) {
+             floatingButton3.setTranslationY(baseTranslationY);
+         }
++        if (safeVaultUi != null) {
++            safeVaultUi.setTranslationY(top);
++        }
+         if (floatingButtonStories != null) {
+             floatingButtonStories.setTranslationY(baseTranslationY - dp(52));
+             if (storyHint != null) {
+@@ -10125,6 +10189,9 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
+                 muteItem.setContentDescription(LocaleController.getString(R.string.ChatsMute));
+             }
+         }
++        if (safeVaultItem != null) {
++            safeVaultItem.setText(SafeVault.isOpen() ? "Убрать из сейфа" : "Спрятать в сейф");
++        }
+         if (readItem != null) {
+             if (canReadCount != 0) {
+                 readItem.setTextAndIcon(LocaleController.getString(R.string.MarkAsRead), R.drawable.msg_markread);
+@@ -11173,6 +11240,21 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
+ 
+     @NonNull
+     public ArrayList<TLRPC.Dialog> getDialogsArray(int currentAccount, int dialogsType, int folderId, boolean frozen) {
++        // SafeVault: в сейфе — только скрытые чаты, вне сейфа — всё, кроме скрытых
++        if (frozen && frozenDialogsList != null) {
++            return frozenDialogsList;
++        }
++        if (!onlySelect && communityId == 0 && SafeVault.isOpen()) {
++            return SafeVault.vaultDialogs(currentAccount);
++        }
++        ArrayList<TLRPC.Dialog> list = getDialogsArrayOriginal(currentAccount, dialogsType, folderId, frozen);
++        if (onlySelect && !safeVaultPicker && SafeVault.isOpen()) {
++            return list;
++        }
++        return SafeVault.withoutHidden(currentAccount, list);
++    }
++
++    private ArrayList<TLRPC.Dialog> getDialogsArrayOriginal(int currentAccount, int dialogsType, int folderId, boolean frozen) {
+         if (frozen && frozenDialogsList != null) {
+             return frozenDialogsList;
+         }
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
+index 52638cf..7e23656 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
+@@ -8,6 +8,8 @@
+ 
+ package org.telegram.ui;
+ 
++import org.telegram.messenger.SafeVault;
++
+ import static org.telegram.messenger.AndroidUtilities.dp;
+ import static org.telegram.messenger.LocaleController.formatPluralString;
+ import static org.telegram.messenger.LocaleController.formatString;
+@@ -6990,6 +6992,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+     @Override
+     protected void onStop() {
+         super.onStop();
++        SafeVault.close(); // SafeVault: свернул приложение — сейф закрывается сам
+         GramWalletStorageAuth.onActivityStopped(this);
+         isStarted = false;
+         PipCoordinator.getInstance().onActivityStop(this);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java
+index 55e4650..51a63e7 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java
+@@ -800,6 +800,16 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
+         proxyButtonView.setAlpha(0f);
+         proxyButtonView.setVisibility(View.GONE);
+         sizeNotifierFrameLayout.addView(proxyButtonView, LayoutHelper.createFrame(32, 32, Gravity.RIGHT | Gravity.TOP, 16, 16, 16, 16));
++
++        // SafeGram: строчка для своего API ID / Hash
++        TextView safeGramApiButton = new TextView(context);
++        safeGramApiButton.setText(org.telegram.messenger.SafeVault.getCustomApiId() > 0 ? "🔑 API: свой (" + org.telegram.messenger.SafeVault.getCustomApiId() + ")" : "🔑 API ID / Hash");
++        safeGramApiButton.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
++        safeGramApiButton.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
++        safeGramApiButton.setPadding(dp(12), dp(6), dp(12), dp(6));
++        safeGramApiButton.setOnClickListener(v -> SafeVaultUi.showApiDialog(LoginActivity.this));
++        sizeNotifierFrameLayout.addView(safeGramApiButton, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL | Gravity.TOP, 0, 18, 0, 0));
++        safeGramApiButton.post(() -> safeGramApiButton.setTranslationY(AndroidUtilities.isTablet() ? 0 : AndroidUtilities.statusBarHeight));
+         updateProxyButton(false, true);
+ 
+         radialProgressView = new RadialProgressView(context);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/SafeVaultUi.java b/TMessagesProj/src/main/java/org/telegram/ui/SafeVaultUi.java
+new file mode 100644
+index 0000000..7b6df16
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/ui/SafeVaultUi.java
+@@ -0,0 +1,359 @@
++package org.telegram.ui;
++
++import static org.telegram.messenger.AndroidUtilities.dp;
++
++import android.content.Context;
++import android.graphics.Color;
++import android.graphics.Typeface;
++import android.graphics.drawable.GradientDrawable;
++import android.os.Bundle;
++import android.text.InputType;
++import android.view.Gravity;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.FrameLayout;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++import android.widget.Toast;
++
++import org.telegram.messenger.AndroidUtilities;
++import org.telegram.messenger.MessagesStorage;
++import org.telegram.messenger.SafeVault;
++import org.telegram.ui.ActionBar.AlertDialog;
++import org.telegram.ui.Components.EditTextBoldCursor;
++import org.telegram.ui.Components.LayoutHelper;
++
++import java.util.ArrayList;
++
++/**
++ * Кнопки сейфа поверх списка чатов:
++ *   ＋  — добавить чат/канал в сейф
++ *   ⚙  — сменить секретный код
++ *   ✕  — КРАСНАЯ кнопка: выйти из сейфа в обычный Telegram
++ */
++public class SafeVaultUi implements SafeVault.Listener {
++
++    private final DialogsActivity fragment;
++    private final LinearLayout panel;
++    private final TextView badge;
++
++    public SafeVaultUi(DialogsActivity fragment, FrameLayout parent) {
++        this.fragment = fragment;
++        Context context = parent.getContext();
++
++        // плашка сверху «СЕЙФ»
++        badge = new TextView(context);
++        badge.setText("🔒 СЕЙФ");
++        badge.setTextColor(Color.WHITE);
++        badge.setTextSize(13);
++        badge.setTypeface(Typeface.DEFAULT_BOLD);
++        badge.setPadding(dp(12), dp(5), dp(12), dp(5));
++        badge.setBackground(round(0xFFD32F2F, dp(14)));
++        badge.setVisibility(View.GONE);
++        badge.setOnClickListener(v -> toast("Сейф открыт. Красная кнопка — выйти."));
++
++        panel = new LinearLayout(context);
++        panel.setOrientation(LinearLayout.VERTICAL);
++        panel.setGravity(Gravity.CENTER_HORIZONTAL);
++        panel.setVisibility(View.GONE);
++
++        TextView add = circle(context, "＋", 0xFF2E7D32, 44, 24);
++        add.setOnClickListener(v -> openPicker());
++        panel.addView(add, LayoutHelper.createLinear(44, 44, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 10));
++
++        TextView settings = circle(context, "⚙", 0xFF455A64, 44, 20);
++        settings.setOnClickListener(v -> showSettings());
++        panel.addView(settings, LayoutHelper.createLinear(44, 44, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 10));
++
++        TextView exit = circle(context, "✕", 0xFFE53935, 56, 26);
++        exit.setContentDescription("Выйти из сейфа");
++        exit.setOnClickListener(v -> SafeVault.close());
++        panel.addView(exit, LayoutHelper.createLinear(56, 56, Gravity.CENTER_HORIZONTAL));
++
++        parent.addView(panel, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.BOTTOM, 20, 0, 0, 14));
++        parent.addView(badge, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM, 0, 0, 0, 24));
++
++        SafeVault.addListener(this);
++        update();
++    }
++
++    private static GradientDrawable round(int color, int radius) {
++        GradientDrawable d = new GradientDrawable();
++        d.setColor(color);
++        d.setCornerRadius(radius);
++        return d;
++    }
++
++    private static TextView circle(Context context, String text, int color, int sizeDp, int textSp) {
++        TextView tv = new TextView(context);
++        tv.setText(text);
++        tv.setTextColor(Color.WHITE);
++        tv.setTextSize(textSp);
++        tv.setTypeface(Typeface.DEFAULT_BOLD);
++        tv.setGravity(Gravity.CENTER);
++        GradientDrawable d = new GradientDrawable();
++        d.setShape(GradientDrawable.OVAL);
++        d.setColor(color);
++        tv.setBackground(d);
++        tv.setElevation(dp(4));
++        return tv;
++    }
++
++    /** Двигаем панель вместе с плавающей кнопкой (над нижними вкладками). */
++    public void setTranslationY(float y) {
++        panel.setTranslationY(y);
++        badge.setTranslationY(y);
++    }
++
++    @Override
++    public void onSafeVaultChanged() {
++        update();
++    }
++
++    private void update() {
++        boolean open = SafeVault.isOpen();
++        applySecureFlag(open && SafeVault.isNoScreenshots());
++        panel.setVisibility(open ? View.VISIBLE : View.GONE);
++        badge.setVisibility(open ? View.VISIBLE : View.GONE);
++        if (open && !SafeVault.isCodeChanged()) {
++            AndroidUtilities.runOnUIThread(() -> {
++                if (SafeVault.isOpen() && !SafeVault.isCodeChanged() && fragment.getParentActivity() != null) {
++                    toast("Стоит код по умолчанию " + SafeVault.DEFAULT_CODE + " — смени его кнопкой ⚙");
++                }
++            }, 400);
++        }
++    }
++
++    /** В сейфе запрещаем скриншоты/запись экрана и прячем превью в «недавних приложениях». */
++    private void applySecureFlag(boolean secure) {
++        android.app.Activity a = fragment.getParentActivity();
++        if (a == null || a.getWindow() == null) {
++            return;
++        }
++        if (secure) {
++            a.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
++        } else {
++            // не ломаем собственную настройку Telegram «запрет скриншотов» при код-пароле
++            boolean telegramWantsSecure = org.telegram.messenger.SharedConfig.passcodeHash.length() > 0 && !org.telegram.messenger.SharedConfig.allowScreenCapture;
++            if (!telegramWantsSecure) {
++                a.getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
++            }
++        }
++    }
++
++    // ---------- настройки ----------
++
++    private void showSettings() {
++        showSettings(fragment);
++    }
++
++    /** Меню SafeGram. Открывается кнопкой ⚙ в сейфе или словом «safegram» в поиске. */
++    public static void showSettings(org.telegram.ui.ActionBar.BaseFragment fragment) {
++        Context context = fragment.getParentActivity();
++        if (context == null) {
++            return;
++        }
++        String[] colorNames = {"по умолчанию", "красный", "оранжевый", "фиолетовый", "зелёный", "бирюзовый", "синий", "розовый"};
++        int color = SafeVault.getSelfColor();
++        CharSequence[] items = new CharSequence[]{
++                "🔑 Сменить код сейфа",
++                "🎨 Цвет моего ника: " + colorNames[Math.max(0, Math.min(7, color + 1))],
++                check(SafeVault.isSelfVerified()) + " Галочка у меня (видно только мне)",
++                check(SafeVault.isGhostTyping()) + " Не показывать «печатает…»",
++                check(SafeVault.isGhostRead()) + " Не отмечать прочитанным",
++                check(SafeVault.isGhostOnline()) + " Невидимка: не показываться «в сети»",
++                check(SafeVault.isHideStories()) + " Скрыть истории сверху",
++                check(SafeVault.isNoScreenshots()) + " Запрет скриншотов в сейфе"
++        };
++        AlertDialog.Builder b = new AlertDialog.Builder(context);
++        b.setTitle("⚙ SafeGram");
++        b.setItems(items, (dialog, which) -> {
++            switch (which) {
++                case 0:
++                    showChangeCode(fragment);
++                    return;
++                case 1:
++                    showColorPicker(fragment);
++                    return;
++                case 2:
++                    SafeVault.setSelfLook(SafeVault.getSelfColor(), !SafeVault.isSelfVerified());
++                    break;
++                case 3:
++                    SafeVault.setGhostTyping(!SafeVault.isGhostTyping());
++                    break;
++                case 4:
++                    SafeVault.setGhostRead(!SafeVault.isGhostRead());
++                    break;
++                case 5:
++                    SafeVault.setGhostOnline(!SafeVault.isGhostOnline());
++                    break;
++                case 6:
++                    SafeVault.setHideStories(!SafeVault.isHideStories());
++                    break;
++                case 7:
++                    SafeVault.setNoScreenshots(!SafeVault.isNoScreenshots());
++                    break;
++            }
++            // снова открываем меню, чтобы было видно новое состояние
++            AndroidUtilities.runOnUIThread(() -> showSettings(fragment), 150);
++        });
++        fragment.showDialog(b.create());
++    }
++
++    private static String check(boolean on) {
++        return on ? "✅" : "⬜";
++    }
++
++    private static void showColorPicker(org.telegram.ui.ActionBar.BaseFragment fragment) {
++        Context context = fragment.getParentActivity();
++        if (context == null) {
++            return;
++        }
++        CharSequence[] items = {"⚪ По умолчанию", "🔴 Красный", "🟠 Оранжевый", "🟣 Фиолетовый", "🟢 Зелёный", "🩵 Бирюзовый", "🔵 Синий", "🩷 Розовый"};
++        AlertDialog.Builder b = new AlertDialog.Builder(context);
++        b.setTitle("Цвет моего ника");
++        b.setItems(items, (dialog, which) -> {
++            SafeVault.setSelfLook(which - 1, SafeVault.isSelfVerified());
++            AndroidUtilities.runOnUIThread(() -> showSettings(fragment), 150);
++        });
++        fragment.showDialog(b.create());
++    }
++
++    private static void toast(Context context, String text) {
++        if (context != null) {
++            Toast.makeText(context, text, Toast.LENGTH_LONG).show();
++        }
++    }
++
++    // ---------- свой API ID / Hash (кнопка на экране входа) ----------
++
++    public static void showApiDialog(org.telegram.ui.ActionBar.BaseFragment fragment) {
++        android.app.Activity context = fragment.getParentActivity();
++        if (context == null) {
++            return;
++        }
++        LinearLayout box = new LinearLayout(context);
++        box.setOrientation(LinearLayout.VERTICAL);
++
++        EditTextBoldCursor idInput = new EditTextBoldCursor(context);
++        idInput.setHint("API ID (только цифры)");
++        idInput.setSingleLine(true);
++        idInput.setInputType(InputType.TYPE_CLASS_NUMBER);
++        idInput.setTextSize(17);
++        idInput.setPadding(dp(4), dp(8), dp(4), dp(8));
++        if (SafeVault.getCustomApiId() > 0) {
++            idInput.setText(String.valueOf(SafeVault.getCustomApiId()));
++        }
++        box.addView(idInput, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 24, 6, 24, 0));
++
++        EditTextBoldCursor hashInput = new EditTextBoldCursor(context);
++        hashInput.setHint("API Hash (32 символа)");
++        hashInput.setSingleLine(true);
++        hashInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
++        hashInput.setTextSize(17);
++        hashInput.setPadding(dp(4), dp(8), dp(4), dp(8));
++        hashInput.setText(SafeVault.getCustomApiHash());
++        box.addView(hashInput, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 24, 10, 24, 0));
++
++        AlertDialog.Builder b = new AlertDialog.Builder(context);
++        b.setTitle("🔑 Свой API ID / Hash");
++        b.setMessage("Возьми их на my.telegram.org → API development tools. Пусто = стандартные. После сохранения приложение перезапустится.\nСейчас: " + (SafeVault.getCustomApiId() > 0 ? "свой (" + SafeVault.getCustomApiId() + ")" : "стандартный"));
++        b.setView(box);
++        b.setPositiveButton("Сохранить", (dialog, which) -> {
++            String idText = idInput.getText() == null ? "" : idInput.getText().toString().trim();
++            String hash = hashInput.getText() == null ? "" : hashInput.getText().toString().trim().toLowerCase();
++            int id;
++            try {
++                id = Integer.parseInt(idText);
++            } catch (Exception e) {
++                id = 0;
++            }
++            if (id <= 0 || !hash.matches("[0-9a-f]{32}")) {
++                toast(context, "Неверно: API ID — число, API Hash — 32 символа (0-9, a-f)");
++                return;
++            }
++            SafeVault.setCustomApi(id, hash);
++            toast(context, "Сохранено, перезапуск…");
++            AndroidUtilities.runOnUIThread(() -> SafeVault.restartApp(context), 600);
++        });
++        b.setNeutralButton("Сбросить", (dialog, which) -> {
++            SafeVault.setCustomApi(0, "");
++            toast(context, "Стандартные значения, перезапуск…");
++            AndroidUtilities.runOnUIThread(() -> SafeVault.restartApp(context), 600);
++        });
++        b.setNegativeButton("Отмена", null);
++        fragment.showDialog(b.create());
++    }
++
++    public void destroy() {
++        applySecureFlag(false);
++        SafeVault.removeListener(this);
++        ViewGroup p = (ViewGroup) panel.getParent();
++        if (p != null) {
++            p.removeView(panel);
++            p.removeView(badge);
++        }
++    }
++
++    private void toast(String text) {
++        if (fragment.getParentActivity() != null) {
++            Toast.makeText(fragment.getParentActivity(), text, Toast.LENGTH_LONG).show();
++        }
++    }
++
++    // ---------- добавить чат в сейф ----------
++
++    private void openPicker() {
++        Bundle args = new Bundle();
++        args.putBoolean("onlySelect", true);
++        args.putBoolean("checkCanWrite", false);
++        args.putBoolean("safeVaultPicker", true);
++        args.putInt("dialogsType", DialogsActivity.DIALOGS_TYPE_DEFAULT);
++        args.putBoolean("allowGlobalSearch", false);
++        DialogsActivity picker = new DialogsActivity(args);
++        picker.setDelegate((f, dids, message, param, notify, scheduleDate, scheduleRepeatPeriod, topicsFragment) -> {
++            ArrayList<Long> ids = new ArrayList<>();
++            for (MessagesStorage.TopicKey key : dids) {
++                ids.add(key.dialogId);
++            }
++            SafeVault.hide(fragment.getCurrentAccount(), ids);
++            f.finishFragment();
++            toast("Добавлено в сейф");
++            return true;
++        });
++        fragment.presentFragment(picker);
++    }
++
++    // ---------- смена кода ----------
++
++    private static void showChangeCode(org.telegram.ui.ActionBar.BaseFragment fragment) {
++        Context context = fragment.getParentActivity();
++        if (context == null) {
++            return;
++        }
++        EditTextBoldCursor input = new EditTextBoldCursor(context);
++        input.setHint("Новый код (от 4 символов)");
++        input.setSingleLine(true);
++        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
++        input.setTextSize(18);
++        input.setPadding(dp(4), dp(8), dp(4), dp(8));
++        FrameLayout wrap = new FrameLayout(context);
++        wrap.addView(input, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP, 24, 6, 24, 0));
++
++        AlertDialog.Builder b = new AlertDialog.Builder(context);
++        b.setTitle("Код сейфа");
++        b.setMessage("Введи этот код в строку поиска — откроется сейф. Код хранится только в виде хэша.");
++        b.setView(wrap);
++        b.setPositiveButton("Сохранить", (dialog, which) -> {
++            String code = input.getText() == null ? "" : input.getText().toString().trim();
++            if (code.length() < 4) {
++                toast(context, "Код слишком короткий — минимум 4 символа");
++                return;
++            }
++            SafeVault.setCode(code);
++            toast(context, "Код сохранён. Не забудь его!");
++        });
++        b.setNegativeButton("Отмена", null);
++        fragment.showDialog(b.create());
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesController.java b/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesController.java
+index 3e0b6b5..15fc4c2 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesController.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesController.java
+@@ -1,5 +1,7 @@
+ package org.telegram.ui.Stories;
+ 
++import org.telegram.messenger.SafeVault;
++
+ import static org.telegram.messenger.LocaleController.getString;
+ 
+ import android.content.Intent;
+@@ -281,6 +283,9 @@ public class StoriesController {
+     }
+ 
+     public boolean hasStories() {
++        if (SafeVault.isHideStories()) {
++            return false; // SafeGram: скрыть истории
++        }
+         return (dialogListStories != null && dialogListStories.size() > 0) || hasSelfStories();
+     }
+ 
+diff --git a/TMessagesProj/src/main/res/values/strings.xml b/TMessagesProj/src/main/res/values/strings.xml
+index da8c1b7..27fa1f7 100644
+--- a/TMessagesProj/src/main/res/values/strings.xml
++++ b/TMessagesProj/src/main/res/values/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+     <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppNameBeta">SafeGram</string>
+     <string name="LanguageName">English</string>
+     <string name="English">English</string>
+     <string name="LanguageNameInEnglish">English</string>
+diff --git a/TMessagesProj_App/build.gradle b/TMessagesProj_App/build.gradle
+index 730e45c..9a3b36b 100644
+--- a/TMessagesProj_App/build.gradle
++++ b/TMessagesProj_App/build.gradle
+@@ -120,13 +120,13 @@ android {
+     productFlavors {
+         bundleAfat {
+             ndk {
+-                abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"
++                abiFilters "arm64-v8a"
+             }
+             buildConfigField "boolean", "BUNDLE", "true"
+         }
+         afat {
+             ndk {
+-                abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"
++                abiFilters "arm64-v8a"
+             }
+             sourceSets.debug {
+                 manifest.srcFile '../TMessagesProj/config/debug/AndroidManifest_SDK23.xml'

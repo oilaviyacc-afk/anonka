@@ -1728,6 +1728,78 @@ public class MessagesStorage extends BaseController {
         storageQueue.postRunnable(() -> saveDiffParamsInternal(seq, pts, date, qts));
     }
 
+    /**
+     * SafeGram: читает сообщения из базы ДО их удаления/перезаписи и кладёт копию в журнал SafeLog.
+     * Выполняется в той же очереди, что и удаление, поэтому всегда успевает раньше.
+     * dialogId = 0 — личные чаты и обычные группы (у них id сообщений общие на аккаунт).
+     */
+    public void safeLogSnapshot(long dialogId, ArrayList<Integer> mids, boolean edited, String newText) {
+        if (mids == null || mids.isEmpty() || !SafeLog.isEnabled()) {
+            return;
+        }
+        final ArrayList<Integer> ids = new ArrayList<>(mids);
+        storageQueue.postRunnable(() -> {
+            SQLiteCursor cursor = null;
+            try {
+                if (dialogId < 0) {
+                    TLRPC.Chat chat = getMessagesController().getChat(-dialogId);
+                    if (chat != null && ChatObject.isChannelAndNotMegaGroup(chat)) {
+                        return; // каналы-рассылки не логируем, только людей и группы
+                    }
+                }
+                String q;
+                if (dialogId != 0) {
+                    q = String.format(Locale.US, "SELECT data FROM messages_v2 WHERE mid IN(%s) AND uid = %d", TextUtils.join(",", ids), dialogId);
+                } else {
+                    q = String.format(Locale.US, "SELECT data FROM messages_v2 WHERE mid IN(%s)", TextUtils.join(",", ids));
+                }
+                cursor = database.queryFinalized(q);
+                int count = 0;
+                TLRPC.Message sample = null;
+                while (cursor.next()) {
+                    NativeByteBuffer data = cursor.byteBufferValue(0);
+                    if (data == null) {
+                        continue;
+                    }
+                    TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                    data.reuse();
+                    if (message == null || message instanceof TLRPC.TL_messageEmpty || message.peer_id == null) {
+                        continue;
+                    }
+                    if (dialogId == 0 && message.peer_id.channel_id != 0) {
+                        continue;
+                    }
+                    if (message.out) {
+                        continue;
+                    }
+                    if (edited) {
+                        String oldText = message.message == null ? "" : message.message;
+                        if (oldText.endsWith(SafeVault.LOCAL_EDIT_MARK)) {
+                            oldText = oldText.substring(0, oldText.length() - SafeVault.LOCAL_EDIT_MARK.length());
+                        }
+                        if (newText == null || newText.equals(oldText)) {
+                            continue;
+                        }
+                    }
+                    SafeLog.log(currentAccount, edited ? SafeLog.TYPE_EDITED : SafeLog.TYPE_DELETED, message, newText);
+                    count++;
+                    if (sample == null) {
+                        sample = message;
+                    }
+                }
+                if (count > 0) {
+                    SafeLog.showBanner(currentAccount, edited ? SafeLog.TYPE_EDITED : SafeLog.TYPE_DELETED, count, sample, newText);
+                }
+            } catch (Exception e) {
+                checkSQLException(e);
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+            }
+        });
+    }
+
     public void safeVaultRecount() {
         storageQueue.postRunnable(() -> resetAllUnreadCounters(false));
     }

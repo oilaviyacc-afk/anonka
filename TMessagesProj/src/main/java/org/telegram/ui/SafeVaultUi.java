@@ -163,7 +163,15 @@ public class SafeVaultUi implements SafeVault.Listener {
                 check(SafeVault.isGhostRead()) + " Не отмечать прочитанным",
                 check(SafeVault.isGhostOnline()) + " Невидимка: не показываться «в сети»",
                 check(SafeVault.isHideStories()) + " Скрыть истории сверху",
-                check(SafeVault.isNoScreenshots()) + " Запрет скриншотов в сейфе"
+                check(SafeVault.isNoScreenshots()) + " Запрет скриншотов в сейфе",
+                "🗑 Журнал удалённых и изменённых",
+                check(org.telegram.messenger.SafeLog.isEnabled()) + " Сохранять удалённые и изменённые",
+                check(org.telegram.messenger.SafeLog.isBannerEnabled()) + " Баннер сверху, когда удаляют/меняют",
+                check(SafeVault.isGhostListen()) + " Не отмечать голосовые и кружки прослушанными",
+                check(SafeVault.isGhostStories()) + " Смотреть истории скрытно",
+                check(SafeVault.isForwardNoAuthor()) + " Пересылать без «Переслано от»",
+                check(org.telegram.messenger.SafeLog.isTrackEnabled()) + " Журнал онлайна и смен профиля",
+                check(LauncherIconController.isEnabled(LauncherIconController.LauncherIcon.CALC)) + " Маскировка: иконка «Калькулятор»"
         };
         AlertDialog.Builder b = new AlertDialog.Builder(context);
         b.setTitle("⚙ SafeGram");
@@ -193,6 +201,33 @@ public class SafeVaultUi implements SafeVault.Listener {
                 case 7:
                     SafeVault.setNoScreenshots(!SafeVault.isNoScreenshots());
                     break;
+                case 8:
+                    fragment.presentFragment(new SafeLogActivity(0, null));
+                    return;
+                case 9:
+                    org.telegram.messenger.SafeLog.setEnabled(!org.telegram.messenger.SafeLog.isEnabled());
+                    break;
+                case 10:
+                    org.telegram.messenger.SafeLog.setBannerEnabled(!org.telegram.messenger.SafeLog.isBannerEnabled());
+                    break;
+                case 11:
+                    SafeVault.setGhostListen(!SafeVault.isGhostListen());
+                    break;
+                case 12:
+                    SafeVault.setGhostStories(!SafeVault.isGhostStories());
+                    break;
+                case 13:
+                    SafeVault.setForwardNoAuthor(!SafeVault.isForwardNoAuthor());
+                    break;
+                case 14:
+                    org.telegram.messenger.SafeLog.setTrackEnabled(!org.telegram.messenger.SafeLog.isTrackEnabled());
+                    break;
+                case 15: {
+                    boolean calc = LauncherIconController.isEnabled(LauncherIconController.LauncherIcon.CALC);
+                    LauncherIconController.setIcon(calc ? LauncherIconController.LauncherIcon.DEFAULT : LauncherIconController.LauncherIcon.CALC);
+                    toast(context, calc ? "Иконка снова SafeGram. Значок обновится через несколько секунд" : "Теперь это «Калькулятор». Значок на рабочем столе обновится через несколько секунд");
+                    return;
+                }
             }
             // снова открываем меню, чтобы было видно новое состояние
             AndroidUtilities.runOnUIThread(() -> showSettings(fragment), 150);
@@ -414,5 +449,68 @@ public class SafeVaultUi implements SafeVault.Listener {
         } catch (Exception e) {
             org.telegram.messenger.FileLog.e(e);
         }
+    }
+
+    // ---------- окно «Инфо SafeGram» о человеке ----------
+
+    public static void showUserInfo(org.telegram.ui.ActionBar.BaseFragment fragment, long userOrChatId, long chatDialogId) {
+        android.app.Activity context = fragment.getParentActivity();
+        if (context == null) {
+            return;
+        }
+        final int account = fragment.getCurrentAccount();
+        org.telegram.messenger.MessagesController mc = org.telegram.messenger.MessagesController.getInstance(account);
+        String name;
+        String username = null;
+        if (userOrChatId > 0) {
+            org.telegram.tgnet.TLRPC.User u = mc.getUser(userOrChatId);
+            name = u != null ? org.telegram.messenger.UserObject.getUserName(u) : String.valueOf(userOrChatId);
+            username = u != null ? org.telegram.messenger.UserObject.getPublicUsername(u) : null;
+        } else {
+            org.telegram.tgnet.TLRPC.Chat c = mc.getChat(-userOrChatId);
+            name = c != null ? c.title : String.valueOf(userOrChatId);
+            username = c != null ? org.telegram.messenger.ChatObject.getPublicUsername(c) : null;
+        }
+        final String finalName = name;
+        final String finalUsername = username;
+        org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+            StringBuilder sb = new StringBuilder();
+            sb.append("👤 ").append(finalName).append("\n");
+            if (finalUsername != null && !finalUsername.isEmpty()) {
+                sb.append("@").append(finalUsername).append("\n");
+            }
+            sb.append("🆔 ID: ").append(userOrChatId > 0 ? userOrChatId : -userOrChatId).append("\n");
+            if (userOrChatId > 0) {
+                sb.append("📅 Аккаунт создан: ").append(org.telegram.messenger.SafeLog.estimateRegDate(userOrChatId)).append(" (примерно, по ID)\n");
+            }
+            if (chatDialogId != 0 && chatDialogId != userOrChatId) {
+                sb.append("💬 ID этого чата: ").append(chatDialogId).append("\n");
+            }
+            sb.append("\n");
+            if (userOrChatId > 0) {
+                sb.append(org.telegram.messenger.SafeLog.buildReport(account, userOrChatId));
+            }
+            final String text = sb.toString();
+            AndroidUtilities.runOnUIThread(() -> {
+                if (fragment.getParentActivity() == null) {
+                    return;
+                }
+                AlertDialog.Builder b = new AlertDialog.Builder(fragment.getParentActivity());
+                b.setTitle("ℹ️ Инфо SafeGram");
+                b.setMessage(text);
+                b.setPositiveButton("Копировать ID", (d, w) -> {
+                    AndroidUtilities.addToClipboard(String.valueOf(userOrChatId > 0 ? userOrChatId : -userOrChatId));
+                    toast(fragment.getParentActivity(), "ID скопирован");
+                });
+                if (chatDialogId != 0 && chatDialogId != userOrChatId) {
+                    b.setNeutralButton("ID чата", (d, w) -> {
+                        AndroidUtilities.addToClipboard(String.valueOf(chatDialogId));
+                        toast(fragment.getParentActivity(), "ID чата скопирован");
+                    });
+                }
+                b.setNegativeButton("Закрыть", null);
+                fragment.showDialog(b.create());
+            });
+        });
     }
 }

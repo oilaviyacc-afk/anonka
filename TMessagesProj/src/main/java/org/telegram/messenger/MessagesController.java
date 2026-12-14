@@ -4797,6 +4797,9 @@ public class MessagesController extends BaseController implements NotificationCe
         }
         SafeVault.decorateSelf(currentAccount, user); // SafeGram: свой цвет ника / галочка
         fromCache = fromCache && user.id / 1000 != 333 && user.id != 777000;
+        if (!fromCache) {
+            SafeLog.observeUser(currentAccount, user); // SafeGram: история профиля
+        }
         TLRPC.User oldUser = users.get(user.id);
         if (oldUser == user && !force) {
             return false;
@@ -12577,6 +12580,9 @@ public class MessagesController extends BaseController implements NotificationCe
         long dialogId = messageObject.getDialogId();
         getMessagesStorage().markMessagesContentAsRead(dialogId, arrayList, 0, 0);
         getNotificationCenter().postNotificationName(NotificationCenter.messagesReadContent, dialogId, arrayList);
+        if (SafeVault.isGhostListen() && (messageObject.isVoice() || messageObject.isRoundVideo()) && !messageObject.isOut()) {
+            return; // SafeGram: у тебя прослушано, а собеседник видит «не прослушано»
+        }
         if (messageObject.getId() < 0) {
             markMessageAsRead(messageObject.getDialogId(), messageObject.messageOwner.random_id, Integer.MIN_VALUE);
         } else {
@@ -17058,6 +17064,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     deletedMessages.put(0, arrayList);
                 }
                 arrayList.addAll(update.messages);
+                getMessagesStorage().safeLogSnapshot(0, update.messages, false, null); // SafeGram: журнал удалённых
             } else if (baseUpdate instanceof TL_update.TL_updateDeleteQuickReplyMessages) {
                 TL_update.TL_updateDeleteQuickReplyMessages update = (TL_update.TL_updateDeleteQuickReplyMessages) baseUpdate;
                 if (deletedQuickReplyMessages == null) {
@@ -17118,6 +17125,9 @@ public class MessagesController extends BaseController implements NotificationCe
                 } else if (baseUpdate instanceof TL_update.TL_updateUserTyping) {
                     TL_update.TL_updateUserTyping update = (TL_update.TL_updateUserTyping) baseUpdate;
                     userId = update.user_id;
+                    if (!(update.action instanceof TLRPC.TL_sendMessageCancelAction)) {
+                        SafeLog.onActivity(currentAccount, update.user_id, "печатал(а) тебе"); // SafeGram
+                    }
                     action = update.action;
                     chatId = 0;
                     threadId = update.top_msg_id;
@@ -17589,6 +17599,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     deletedMessages.put(dialogId, arrayList);
                 }
                 arrayList.addAll(update.messages);
+                getMessagesStorage().safeLogSnapshot(dialogId, update.messages, false, null); // SafeGram: журнал удалённых
             } else if (baseUpdate instanceof TL_update.TL_updateChannel) {
                 if (BuildVars.LOGS_ENABLED) {
                     TL_update.TL_updateChannel update = (TL_update.TL_updateChannel) baseUpdate;
@@ -17709,6 +17720,12 @@ public class MessagesController extends BaseController implements NotificationCe
                 }
 
                 MessageObject.getDialogId(message);
+                if (!message.out) {
+                    // SafeGram: сохраняем старый текст ДО того, как правка перезапишет его в базе
+                    ArrayList<Integer> editedIds = new ArrayList<>();
+                    editedIds.add(message.id);
+                    getMessagesStorage().safeLogSnapshot(message.dialog_id, editedIds, true, message.message == null ? "" : message.message);
+                }
 
                 ConcurrentHashMap<Long, Integer> read_max = message.out ? dialogs_read_outbox_max : dialogs_read_inbox_max;
                 Integer value = read_max.get(message.dialog_id);
@@ -18187,6 +18204,7 @@ public class MessagesController extends BaseController implements NotificationCe
                             currentUser.id = update.user_id;
                             currentUser.status = update.status;
                         }
+                        SafeLog.onStatus(currentAccount, update.user_id, update.status); // SafeGram: журнал онлайна
                         TLRPC.User toDbUser = new TLRPC.TL_user();
                         toDbUser.id = update.user_id;
                         toDbUser.status = update.status;
@@ -18222,6 +18240,19 @@ public class MessagesController extends BaseController implements NotificationCe
                     } else if (baseUpdate instanceof TL_update.TL_updateUserName) {
                         TL_update.TL_updateUserName update = (TL_update.TL_updateUserName) baseUpdate;
                         TLRPC.User currentUser = getUser(update.user_id);
+                        {
+                            // SafeGram: настоящее имя человека (даже если он у тебя в контактах под другим)
+                            String sgUsername = "";
+                            if (update.usernames != null) {
+                                for (int i = 0; i < update.usernames.size(); ++i) {
+                                    if (update.usernames.get(i).active && !TextUtils.isEmpty(update.usernames.get(i).username)) {
+                                        sgUsername = update.usernames.get(i).username;
+                                        break;
+                                    }
+                                }
+                            }
+                            SafeLog.observeProfile(currentAccount, update.user_id, ContactsController.formatName(update.first_name, update.last_name), sgUsername, -1);
+                        }
                         if (currentUser != null) {
                             if (!UserObject.isContact(currentUser)) {
                                 currentUser.first_name = update.first_name;

@@ -186,6 +186,30 @@ public class SafeVault {
         notifyChanged();
     }
 
+    public static boolean isGhostListen() {
+        return prefs().getBoolean("ghost_listen", false);
+    }
+
+    public static void setGhostListen(boolean value) {
+        prefs().edit().putBoolean("ghost_listen", value).apply();
+    }
+
+    public static boolean isGhostStories() {
+        return prefs().getBoolean("ghost_stories", false);
+    }
+
+    public static void setGhostStories(boolean value) {
+        prefs().edit().putBoolean("ghost_stories", value).apply();
+    }
+
+    public static boolean isForwardNoAuthor() {
+        return prefs().getBoolean("forward_no_author", false);
+    }
+
+    public static void setForwardNoAuthor(boolean value) {
+        prefs().edit().putBoolean("forward_no_author", value).apply();
+    }
+
     public static boolean isGhostRead() {
         return prefs().getBoolean("ghost_read", false);
     }

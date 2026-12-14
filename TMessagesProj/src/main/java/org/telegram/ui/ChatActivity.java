@@ -1253,6 +1253,8 @@ public class ChatActivity extends BaseFragment implements
     public final static int OPTION_FORWARD = 2;
     public final static int OPTION_COPY = 3;
     public final static int OPTION_SAFEGRAM_LOCAL_EDIT = 9001; // SafeGram
+    public final static int OPTION_SAFEGRAM_CHAT_LOG = 9002; // SafeGram
+    public final static int OPTION_SAFEGRAM_INFO = 9003; // SafeGram
     public final static int OPTION_SAVE_TO_GALLERY = 4;
     public final static int OPTION_APPLY_LOCALIZATION_OR_THEME = 5;
     public final static int OPTION_SHARE = 6;
@@ -32667,6 +32669,14 @@ public class ChatActivity extends BaseFragment implements
                 options.add(OPTION_SAFEGRAM_LOCAL_EDIT);
                 icons.add(R.drawable.msg_edit);
             }
+            if (!suggestEdit && selectedObject != null && chatMode == 0) {
+                items.add("ℹ️ Инфо: ID, онлайн, история");
+                options.add(OPTION_SAFEGRAM_INFO);
+                icons.add(R.drawable.msg_info);
+                items.add("Удалённые и изменённые здесь");
+                options.add(OPTION_SAFEGRAM_CHAT_LOG);
+                icons.add(R.drawable.msg_delete);
+            }
 
             if (options.isEmpty() && optionsView == null) {
                 return false;
@@ -35067,6 +35077,18 @@ public class ChatActivity extends BaseFragment implements
             }
             case OPTION_SAFEGRAM_LOCAL_EDIT: {
                 SafeVaultUi.showLocalEditDialog(this, selectedObject);
+                break;
+            }
+            case OPTION_SAFEGRAM_INFO: {
+                long from = selectedObject.getFromChatId();
+                if (from == 0) {
+                    from = dialog_id;
+                }
+                SafeVaultUi.showUserInfo(this, from, dialog_id);
+                break;
+            }
+            case OPTION_SAFEGRAM_CHAT_LOG: {
+                presentFragment(new SafeLogActivity(dialog_id, "🗑 Журнал этого чата"));
                 break;
             }
             case OPTION_COPY: {

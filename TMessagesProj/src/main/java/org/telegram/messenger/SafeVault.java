@@ -349,6 +349,76 @@ public class SafeVault {
         android.os.Process.killProcess(android.os.Process.myPid());
     }
 
+    // ---------- локальная правка чужих сообщений ----------
+    // Меняется только то, что видишь ТЫ. На серверах и у собеседника всё остаётся как было.
+    // Изменённое сообщение помечается значком ✎, чтобы скриншот нельзя было выдать за настоящую переписку.
+
+    public static final String LOCAL_EDIT_MARK = "  ✎";
+    private static volatile Boolean anyEdits;
+
+    private static SharedPreferences editPrefs() {
+        return ApplicationLoader.applicationContext.getSharedPreferences("safegram_edits", Context.MODE_PRIVATE);
+    }
+
+    private static String editKey(int account, TLRPC.Message m) {
+        return account + "_" + MessageObject.getDialogId(m) + "_" + m.id;
+    }
+
+    public static boolean hasLocalEdit(int account, TLRPC.Message m) {
+        if (m == null || m.id <= 0 || ApplicationLoader.applicationContext == null) {
+            return false;
+        }
+        return editPrefs().contains("t_" + editKey(account, m));
+    }
+
+    public static void applyLocalEdit(int account, TLRPC.Message m) {
+        if (m == null || m.id <= 0 || ApplicationLoader.applicationContext == null) {
+            return;
+        }
+        if (anyEdits == null) {
+            anyEdits = !editPrefs().getAll().isEmpty();
+        }
+        if (!anyEdits) {
+            return;
+        }
+        SharedPreferences p = editPrefs();
+        String text = p.getString("t_" + editKey(account, m), null);
+        if (text != null) {
+            m.message = text + LOCAL_EDIT_MARK;
+            m.entities = new ArrayList<>();
+        }
+    }
+
+    /** Сохраняет новый текст. original — настоящий текст до правки (нужен, чтобы вернуть). */
+    public static void setLocalEdit(int account, TLRPC.Message m, String text) {
+        String key = editKey(account, m);
+        SharedPreferences p = editPrefs();
+        SharedPreferences.Editor e = p.edit();
+        if (!p.contains("o_" + key)) {
+            e.putString("o_" + key, m.message == null ? "" : m.message);
+        }
+        e.putString("t_" + key, text).apply();
+        anyEdits = true;
+        m.message = text + LOCAL_EDIT_MARK;
+        m.entities = new ArrayList<>();
+    }
+
+    public static void removeLocalEdit(int account, TLRPC.Message m) {
+        String key = editKey(account, m);
+        SharedPreferences p = editPrefs();
+        String original = p.getString("o_" + key, null);
+        p.edit().remove("t_" + key).remove("o_" + key).commit();
+        anyEdits = !p.getAll().isEmpty();
+        if (original != null) {
+            m.message = original;
+        }
+    }
+
+    public static String getOriginalText(int account, TLRPC.Message m) {
+        String original = editPrefs().getString("o_" + editKey(account, m), null);
+        return original != null ? original : (m.message == null ? "" : m.message);
+    }
+
     // ---------- код ----------
 
     private static String hash(String text) {

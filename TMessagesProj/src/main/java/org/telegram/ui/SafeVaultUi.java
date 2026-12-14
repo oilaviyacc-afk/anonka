@@ -356,4 +356,63 @@ public class SafeVaultUi implements SafeVault.Listener {
         b.setNegativeButton("Отмена", null);
         fragment.showDialog(b.create());
     }
+
+    // ---------- локальная правка сообщения ----------
+
+    public static void showLocalEditDialog(ChatActivity chat, org.telegram.messenger.MessageObject obj) {
+        Context context = chat.getParentActivity();
+        if (context == null || obj == null || obj.messageOwner == null) {
+            return;
+        }
+        final int account = chat.getCurrentAccount();
+        final org.telegram.tgnet.TLRPC.Message msg = obj.messageOwner;
+        final boolean edited = SafeVault.hasLocalEdit(account, msg);
+        String current = msg.message == null ? "" : msg.message;
+        if (edited && current.endsWith(SafeVault.LOCAL_EDIT_MARK)) {
+            current = current.substring(0, current.length() - SafeVault.LOCAL_EDIT_MARK.length());
+        }
+
+        EditTextBoldCursor input = new EditTextBoldCursor(context);
+        input.setText(current);
+        input.setTextSize(17);
+        input.setMaxLines(8);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        input.setPadding(dp(4), dp(8), dp(4), dp(8));
+        FrameLayout wrap = new FrameLayout(context);
+        wrap.addView(input, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP, 24, 6, 24, 0));
+
+        AlertDialog.Builder b = new AlertDialog.Builder(context);
+        b.setTitle("✎ Изменить локально");
+        b.setMessage("Текст поменяется только у тебя на телефоне. У собеседника и на серверах ничего не меняется. Изменённое сообщение помечается значком ✎.");
+        b.setView(wrap);
+        b.setPositiveButton("Сохранить", (dialog, which) -> {
+            String text = input.getText() == null ? "" : input.getText().toString();
+            if (text.trim().isEmpty()) {
+                toast(context, "Текст пустой");
+                return;
+            }
+            SafeVault.setLocalEdit(account, msg, text);
+            refreshMessage(account, obj);
+        });
+        if (edited) {
+            b.setNeutralButton("Вернуть оригинал", (dialog, which) -> {
+                SafeVault.removeLocalEdit(account, msg);
+                refreshMessage(account, obj);
+            });
+        }
+        b.setNegativeButton("Отмена", null);
+        chat.showDialog(b.create());
+    }
+
+    private static void refreshMessage(int account, org.telegram.messenger.MessageObject old) {
+        try {
+            org.telegram.messenger.MessageObject fresh = new org.telegram.messenger.MessageObject(account, old.messageOwner, old.replyMessageObject, true, true);
+            ArrayList<org.telegram.messenger.MessageObject> list = new ArrayList<>();
+            list.add(fresh);
+            org.telegram.messenger.NotificationCenter.getInstance(account).postNotificationName(
+                    org.telegram.messenger.NotificationCenter.replaceMessagesObjects, old.getDialogId(), list);
+        } catch (Exception e) {
+            org.telegram.messenger.FileLog.e(e);
+        }
+    }
 }
